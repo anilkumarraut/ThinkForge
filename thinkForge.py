@@ -1,8 +1,10 @@
 # Modified from GRPO-Zero (https://github.com/policy-gradient/GRPO-Zero), Apache-2.0.
-# Changes: renamed from grpo.py; one docstring reworded.
+# Changes: renamed from grpo.py; greedy decoding option in rollout; option to
+# skip dividing the advantage by the group standard deviation; finished
+# answers are dropped from the batch during generation; an unused variable
+# removed.
 import dataclasses
 import gc
-import math
 from collections import defaultdict
 from typing import Callable, List
 
@@ -24,7 +26,22 @@ def rollout(
     reward_function: Callable,
     device: torch.device,
     dtype: torch.dtype,
+    greedy: bool = False,
+    compact: bool = True,
+    compact_threshold: float = 0.75,
 ) -> List[Episode]:
+    """Generate answers for a batch of questions and score them.
+
+    With greedy=True the most likely token is always chosen. That is used for
+    evaluation: it gives the same answer every time and draws no random
+    numbers, so evaluating never changes what training does next.
+
+    With compact=True, answers that have finished are removed from the batch
+    whenever the number still running falls to `compact_threshold` of the
+    current batch or below. The answers produced are the same; only the time
+    spent changes. (With sampling, the random numbers are drawn in a
+    different pattern, so individual samples differ from compact=False.)
+    """
     end_token = tokenizer.eos_token
     end_token_id = tokenizer.eos_token_id
     pad_token_id = tokenizer.pad_token_id
@@ -51,6 +68,10 @@ def rollout(
     input_text_mask = tokens != pad_token_id
     assert min_prompt_len < total_len
     is_finished = torch.zeros((bsz,), dtype=torch.bool, device=device)
+    # Rows of `tokens` the model is still computing, in the order their
+    # entries sit in the KV cache. Finished answers are dropped from this
+    # list, so the model stops spending time on them.
+    active = torch.arange(bsz, device=device)
 
     for cur_pos in range(min_prompt_len, total_len):
         print(
@@ -59,23 +80,34 @@ def rollout(
             end="",
         )
         with torch.autocast(device_type=device.type, dtype=dtype):
-            logits = model.inference(tokens[:, prev_pos:cur_pos], prev_pos)
-        probs = torch.softmax(logits[:, -1], dim=-1)
-        next_token = torch.multinomial(probs, num_samples=1)
+            logits = model.inference(tokens[active, prev_pos:cur_pos], prev_pos)
+        if greedy:
+            next_token = torch.argmax(logits[:, -1], dim=-1)
+        else:
+            probs = torch.softmax(logits[:, -1], dim=-1)
+            next_token = torch.multinomial(probs, num_samples=1)
         next_token = next_token.reshape(-1)
-        next_token = torch.where(
-            input_text_mask[:, cur_pos], tokens[:, cur_pos], next_token
-        )
+        is_prompt_token = input_text_mask[active, cur_pos]
+        next_token = torch.where(is_prompt_token, tokens[active, cur_pos], next_token)
         # if an rollout is finished, we fill the rest of the tokens with pad_token_id
-        next_token = torch.where(is_finished, pad_token_id, next_token)
-        tokens[:, cur_pos] = next_token
+        next_token = torch.where(is_finished[active], pad_token_id, next_token)
+        tokens[active, cur_pos] = next_token
         if end_token_id is not None:
             is_end_token = next_token == end_token_id
-            is_generated_token = ~input_text_mask[:, cur_pos]
-            is_finished = is_finished | (is_end_token & is_generated_token)
+            is_finished[active] |= is_end_token & ~is_prompt_token
         prev_pos = cur_pos
-        if is_finished.all():
+
+        still_running = ~is_finished[active]
+        num_running = int(still_running.sum())
+        if num_running == 0:
             break
+        # Once enough answers have finished, remove them from the batch.
+        # Moving the cache costs time, so it is not done for every single one.
+        some_finished = num_running < len(active)
+        if compact and some_finished and num_running <= compact_threshold * len(active):
+            keep = still_running.nonzero().squeeze(1)
+            model.compact_kv_cache(keep, length=cur_pos)
+            active = active[keep]
     model.del_kv_cache()
     gc.collect()
     torch.cuda.empty_cache()
@@ -116,8 +148,14 @@ def rollout(
     return episodes
 
 
-def normalize_rewards_per_group(episodes: List[Episode]) -> List[Episode]:
-    """Normalize rewards per group. A group is defined by the prefix."""
+def normalize_rewards_per_group(
+    episodes: List[Episode], use_std: bool = True
+) -> List[Episode]:
+    """Normalize rewards per group. A group is defined by the prefix.
+
+    With use_std=False the reward is only centred on the group mean and not
+    divided by the group's standard deviation (the "Dr. GRPO" variant).
+    """
     groups = defaultdict(list)
     for episode in episodes:
         groups[tuple(episode.prefix)].append(episode)
@@ -127,7 +165,9 @@ def normalize_rewards_per_group(episodes: List[Episode]) -> List[Episode]:
         mean_reward = np.mean(group_rewards)
         std_reward = np.std(group_rewards)
         for episode in group:
-            normalized_reward = (episode.reward - mean_reward) / (std_reward + 1e-4)
+            normalized_reward = episode.reward - mean_reward
+            if use_std:
+                normalized_reward = normalized_reward / (std_reward + 1e-4)
             episode = dataclasses.replace(episode, reward=normalized_reward)
             output.append(episode)
     return output
@@ -148,12 +188,12 @@ def update_policy(
     max_grad_norm: float,
     device: torch.device,
     dtype: torch.dtype,
+    use_std: bool = True,
 ):
     """Run one ThinkForge policy update on a batch of episodes."""
-    episodes = normalize_rewards_per_group(episodes)
+    episodes = normalize_rewards_per_group(episodes, use_std=use_std)
     # sort episodes by token length for efficient (micro-)batching
     episodes.sort(key=lambda x: len(x.prefix_token_ids) + len(x.generated_token_ids))
-    num_micro_batches = math.ceil(len(episodes) / micro_batch_size)
     num_target_tokens = sum(len(episode.generated_token_ids) for episode in episodes)
     entropy = 0.0
 

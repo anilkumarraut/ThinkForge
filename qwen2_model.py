@@ -1,3 +1,5 @@
+# Modified from GRPO-Zero (https://github.com/policy-gradient/GRPO-Zero), Apache-2.0.
+# Changes: compact_kv_cache, which drops finished answers from the cache.
 import json
 from dataclasses import dataclass
 from pathlib import Path
@@ -116,6 +118,16 @@ class Attention(nn.Module):
     def del_kv_cache(self):
         self.cache_k = None
         self.cache_v = None
+
+    def compact_kv_cache(self, keep: torch.Tensor, length: int):
+        """Keep only the cache rows listed in `keep`, moved to the front.
+
+        Added in ThinkForge. Used during generation to stop spending time on
+        answers that have already finished. `length` is how many positions
+        of the cache are filled so far.
+        """
+        self.cache_k[: len(keep), :length] = self.cache_k[keep, :length]
+        self.cache_v[: len(keep), :length] = self.cache_v[keep, :length]
 
     def forward(
         self,
@@ -302,6 +314,10 @@ class Transformer(nn.Module):
     def del_kv_cache(self):
         for layer in self.layers:
             layer.self_attn.del_kv_cache()
+
+    def compact_kv_cache(self, keep: torch.Tensor, length: int):
+        for layer in self.layers:
+            layer.self_attn.compact_kv_cache(keep, length)
 
     @classmethod
     def from_pretrained(cls, ckpt_path, device: torch.device):

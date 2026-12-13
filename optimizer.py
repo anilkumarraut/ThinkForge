@@ -1,3 +1,5 @@
+# Modified from GRPO-Zero (https://github.com/policy-gradient/GRPO-Zero), Apache-2.0.
+# Changes: load_state_dict override so a resumed run keeps its state on the CPU.
 import math
 
 import torch
@@ -32,6 +34,37 @@ class MemoryEfficientAdamW(AdamW):
         )
         self.pin_memory = pin_memory
         self.enabled = enabled
+
+    def load_state_dict(self, state_dict):
+        """Restore optimizer state when resuming (added in ThinkForge).
+
+        The standard loader moves every state tensor to the weight's device
+        and dtype. In memory-efficient mode that would put the running
+        averages on the GPU in bfloat16, which defeats the point of this
+        optimizer and loses precision. So here the state is put back on the
+        CPU in float32, exactly as step() created it.
+        """
+        if not self.enabled:
+            return super(MemoryEfficientAdamW, self).load_state_dict(state_dict)
+
+        saved_state = state_dict["state"]
+        saved_ids = [i for group in state_dict["param_groups"] for i in group["params"]]
+        # Let the parent restore the settings (lr, betas, ...) with no state.
+        super(MemoryEfficientAdamW, self).load_state_dict(
+            {"state": {}, "param_groups": state_dict["param_groups"]}
+        )
+        params = [p for group in self.param_groups for p in group["params"]]
+        for saved_id, param in zip(saved_ids, params):
+            if saved_id not in saved_state:
+                continue
+            restored = {}
+            for key, value in saved_state[saved_id].items():
+                if torch.is_tensor(value):
+                    value = value.to(device="cpu", dtype=torch.float32).clone()
+                    if self.pin_memory:
+                        value = value.pin_memory()
+                restored[key] = value
+            self.state[param] = restored
 
     @torch.no_grad()
     def step(self, closure=None):

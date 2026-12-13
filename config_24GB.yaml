@@ -4,12 +4,21 @@ model:
   dtype: "bfloat16"
 data:
   path: "Countdown-Tasks-3to4"
-  test_size: 128
+  # Number of held-out test problems
+  test_size: 1000
+  # "hashed": no test problem shares its numbers with a training problem.
+  # "positional": the original split (the last test_size rows).
+  split_method: "hashed"
+lora:
+  # Train small adapters instead of every weight. When enabled, raise
+  # training.learning_rate (1.0e-4 is a common starting point for LoRA).
+  enabled: false
+  rank: 16
+  alpha: 32
 training:
   random_seed: 1337
   # Stop after this many training steps (remove to train on the whole dataset)
   max_steps: 500
-  max_prompt_len: 256
   max_gen_len: 1024
   batch_size: 256
   num_questions_per_batch: 32
@@ -19,10 +28,25 @@ training:
   learning_rate: 1.0e-5
   weight_decay: 0.0
   betas: [0.9, 0.999]
+  # Divide each advantage by its group's standard deviation (original GRPO).
+  # Set to false to only subtract the group mean.
+  advantage_std_normalization: true
   ckpt_dir: "ckpt"
   log_dir: "logs"
   skip_unfinished_episodes: false
+  # Save the weights every this many steps
   ckpt_save_interval: 100
+  # Save the full resume state every this many steps (used by --resume)
+  resume_save_interval: 50
   eval_interval: 10
+  # Problems used for the quick evaluation during training
+  eval_size: 128
   # save GPU memory by offloading the optimizer states to CPU
   memory_efficient_adamw: true
+cloud:
+  # Back up checkpoints to this S3 location, for example "s3://my-bucket/run1".
+  # Leave empty to keep checkpoints only on the instance's disk.
+  s3_uri: ""
+  # On an AWS Spot instance, save and stop when AWS warns that it is about to
+  # take the instance back.
+  watch_spot_interruption: false

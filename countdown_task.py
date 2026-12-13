@@ -1,12 +1,17 @@
 # Modified from GRPO-Zero (https://github.com/policy-gradient/GRPO-Zero), Apache-2.0.
-# Changes: answers containing "**" or "//" are rejected before evaluation.
+# Changes: answers are checked with a safe parser instead of eval(); the test
+# set is chosen by hashing so no test problem also appears in training; a
+# sampler whose shuffle order can be resumed.
+import hashlib
 import re
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 import pandas as pd
-from torch.utils.data import Dataset
+import torch
+from torch.utils.data import Dataset, Sampler
 
+from arithmetic import ExpressionError, evaluate_expression, numbers_in
 from data_types import MiniBatch
 from tokenizer import Tokenizer
 
@@ -23,6 +28,39 @@ USER_TEMPLATE = (
 RESPONSE_PROMPT = "Let me solve this step by step.\n<think>"
 
 
+def problem_key(nums) -> str:
+    """Two problems with the same numbers in any order get the same key."""
+    return " ".join(str(n) for n in sorted(int(n) for n in nums))
+
+
+def split_dataset(data: pd.DataFrame, test_size: int, method: str = "hashed"):
+    """Split the dataset into (train, test).
+
+    "positional" is the original split: the last `test_size` rows are the test
+    set. Some of those rows use the same numbers as training rows.
+
+    "hashed" (new in ThinkForge) picks `test_size` sets of numbers by hashing
+    them, keeps one test problem per set, and removes every problem that uses
+    one of those sets from training. The choice depends only on the numbers,
+    so it is the same on every machine and every run.
+    """
+    if method == "positional":
+        return data.iloc[:-test_size], data.iloc[-test_size:]
+    if method != "hashed":
+        raise ValueError(f"unknown split method: {method}")
+
+    keys = data["nums"].map(problem_key)
+    hashes = {key: hashlib.sha256(key.encode()).hexdigest() for key in keys.unique()}
+    test_keys = sorted(hashes, key=hashes.get)[:test_size]
+    is_test = keys.isin(set(test_keys))
+
+    train = data[~is_test]
+    # One problem per chosen set of numbers, in hash order.
+    test = data[is_test].assign(_key=keys[is_test]).drop_duplicates("_key")
+    test = test.set_index("_key").loc[test_keys].reset_index(drop=True)
+    return train, test
+
+
 class CountdownTasksDataset(Dataset):
     """Prepare Countdown Tasks for training"""
 
@@ -32,12 +70,14 @@ class CountdownTasksDataset(Dataset):
         data_path: str,
         split: str = "train",
         test_size: int = 100,
+        split_method: str = "hashed",
+        max_examples: Optional[int] = None,
     ):
         data = pd.read_parquet(Path(data_path) / "data")
-        # use the last `test_size` examples for testing
-        self.data = (
-            data.iloc[:-test_size] if split == "train" else data.iloc[-test_size:]
-        )
+        train, test = split_dataset(data, test_size, split_method)
+        self.data = train if split == "train" else test
+        if max_examples is not None:
+            self.data = self.data.iloc[:max_examples]
         self.tokenizer = tokenizer
 
     def __len__(self):
@@ -82,6 +122,29 @@ class CountdownTasksDataset(Dataset):
         )
 
 
+class ResumableSampler(Sampler):
+    """Shuffled order of the training questions that a resumed run can rejoin.
+
+    The order is decided only by the seed, so it can be rebuilt at any time.
+    A resumed run passes `start_index` (questions already used) to continue
+    from the right place instead of starting the shuffle again.
+    """
+
+    def __init__(self, num_examples: int, seed: int, start_index: int = 0):
+        self.num_examples = num_examples
+        self.seed = seed
+        self.start_index = start_index
+
+    def __iter__(self):
+        generator = torch.Generator(device="cpu")
+        generator.manual_seed(self.seed)
+        order = torch.randperm(self.num_examples, generator=generator, device="cpu")
+        return iter(order[self.start_index :].tolist())
+
+    def __len__(self):
+        return max(self.num_examples - self.start_index, 0)
+
+
 def format_reward_function(response: str, end_token: Optional[str] = None) -> float:
     """
     Checks if the response follows the format <think>...</think><answer>...</answer>
@@ -124,32 +187,19 @@ def answer_reward_function(
         return 0.0
 
     answer_content = answer_match.group(1)
-    if not answer_content:
-        return 0.0
 
-    allowed_chars = r"^[0-9+\-*/() ]+$"
-    if not re.match(allowed_chars, answer_content):
-        return 0.0
-
-    # Only +, -, *, / are allowed. "**" must also be rejected because evaluating
-    # something like 95**88**77 would hang the training.
-    if "**" in answer_content or "//" in answer_content:
+    # Work out the value without executing the model's text.
+    try:
+        result = evaluate_expression(answer_content)
+    except ExpressionError:
         return 0.0
 
     # Check if the answer uses all numbers exactly once
-    used_numbers = [int(n) for n in re.findall(r"\d+", answer_content)]
-    if sorted(used_numbers) != sorted(numbers):
+    if sorted(numbers_in(answer_content)) != sorted(int(n) for n in numbers):
         return 0.0
 
-    # Check if the answer evaluates to the target
-    try:
-        result = eval(answer_content, {"__builtins__": None}, {})
-        if abs(float(result) - float(target)) < 1e-5:
-            return 1.0
-    except:
-        pass
-
-    return 0.0
+    # Check if the answer evaluates to the target (exact arithmetic)
+    return 1.0 if result == int(target) else 0.0
 
 
 def reward_function(
